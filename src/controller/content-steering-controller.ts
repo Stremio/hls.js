@@ -24,6 +24,7 @@ import type {
 import type { RetryConfig } from '../config';
 
 import type { MediaAttributes, MediaPlaylist } from '../types/media-playlist';
+import { ErrorDetails } from '../errors';
 
 export type SteeringManifest = {
   VERSION: 1;
@@ -204,7 +205,11 @@ export default class ContentSteeringController
         this.updatePathwayPriority(pathwayPriority);
         errorAction.resolved = this.pathwayId !== errorPathway;
       }
-      if (!errorAction.resolved) {
+      if (data.details === ErrorDetails.BUFFER_APPEND_ERROR && !data.fatal) {
+        // Error will become fatal in buffer-controller when reaching `appendErrorMaxRetry`
+        // Stream-controllers are expected to reduce buffer length even if this is not deemed a QuotaExceededError
+        errorAction.resolved = true;
+      } else if (!errorAction.resolved) {
         this.warn(
           `Could not resolve ${data.details} ("${
             data.error.message
