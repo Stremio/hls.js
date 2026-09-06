@@ -109,6 +109,7 @@ export class SubtitleStreamController
 
   onManifestLoading() {
     this.mainDetails = null;
+    this.levels = null;
     this.fragmentTracker.removeAllFragments();
   }
 
@@ -126,6 +127,9 @@ export class SubtitleStreamController
     data: SubtitleFragProcessed,
   ) {
     const { frag, success } = data;
+    if (this.fragContextChanged(frag)) {
+      return;
+    }
     this.fragPrevious = frag;
     this.state = State.IDLE;
     if (!success) {
@@ -203,7 +207,10 @@ export class SubtitleStreamController
   onError(event: Events.ERROR, data: ErrorData) {
     const frag = data.frag;
 
-    if (frag?.type === PlaylistLevelType.SUBTITLE) {
+    if (
+      frag?.type === PlaylistLevelType.SUBTITLE &&
+      !this.fragContextChanged(frag)
+    ) {
       if (this.fragCurrent) {
         this.fragCurrent.abortRequests();
       }
@@ -218,12 +225,13 @@ export class SubtitleStreamController
     event: Events.SUBTITLE_TRACKS_UPDATED,
     { subtitleTracks }: SubtitleTracksUpdatedData,
   ) {
-    if (!this.levels || subtitleOptionsIdentical(this.levels, subtitleTracks)) {
+    if (this.levels && subtitleOptionsIdentical(this.levels, subtitleTracks)) {
       this.levels = subtitleTracks.map(
         (mediaPlaylist) => new Level(mediaPlaylist),
       );
       return;
     }
+    this.currentTrackId = -1;
     this.tracksBuffered = [];
     this.levels = subtitleTracks.map((mediaPlaylist) => {
       const level = new Level(mediaPlaylist);
@@ -243,7 +251,22 @@ export class SubtitleStreamController
     event: Events.SUBTITLE_TRACK_SWITCH,
     data: TrackSwitchedData,
   ) {
+    const trackChanged = this.currentTrackId !== data.id;
     this.currentTrackId = data.id;
+
+    if (trackChanged) {
+      const { fragCurrent } = this;
+      if (fragCurrent) {
+        fragCurrent.abortRequests();
+        if (this.fragmentTracker.getState(fragCurrent) !== FragmentState.OK) {
+          this.fragmentTracker.removeFragment(fragCurrent);
+        }
+      }
+      this.fragCurrent = this.fragPrevious = null;
+      if (this.state !== State.STOPPED) {
+        this.state = State.IDLE;
+      }
+    }
 
     if (!this.levels?.length || this.currentTrackId === -1) {
       this.clearInterval();
@@ -371,17 +394,22 @@ export class SubtitleStreamController
           decryptData.iv.buffer,
         )
         .catch((err) => {
-          hls.trigger(Events.ERROR, {
-            type: ErrorTypes.MEDIA_ERROR,
-            details: ErrorDetails.FRAG_DECRYPT_ERROR,
-            fatal: false,
-            error: err,
-            reason: err.message,
-            frag,
-          });
+          if (!this.fragContextChanged(frag)) {
+            hls.trigger(Events.ERROR, {
+              type: ErrorTypes.MEDIA_ERROR,
+              details: ErrorDetails.FRAG_DECRYPT_ERROR,
+              fatal: false,
+              error: err,
+              reason: err.message,
+              frag,
+            });
+          }
           throw err;
         })
         .then((decryptedData) => {
+          if (this.fragContextChanged(frag)) {
+            return;
+          }
           const endTime = performance.now();
           hls.trigger(Events.FRAG_DECRYPTED, {
             frag,
@@ -393,10 +421,19 @@ export class SubtitleStreamController
           });
         })
         .catch((err) => {
+          if (this.fragContextChanged(frag)) {
+            return;
+          }
           this.warn(`${err.name}: ${err.message}`);
           this.state = State.IDLE;
         });
     }
+  }
+
+  protected fragContextChanged(frag: Fragment | null) {
+    return (
+      !frag || frag !== this.fragCurrent || frag.level !== this.currentTrackId
+    );
   }
 
   doTick() {
