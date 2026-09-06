@@ -3177,6 +3177,8 @@ export class SubtitleStreamController extends BaseStreamController implements Ne
     // (undocumented)
     doTick(): void;
     // (undocumented)
+    protected fragContextChanged(frag: Fragment | null): boolean;
+    // (undocumented)
     protected getMaxBufferLength(mainBufferLength?: number): number;
     // (undocumented)
     _handleFragmentLoadComplete(fragLoadedData: FragLoadedData): void;

@@ -8,9 +8,11 @@ import { PlaylistLevelType } from '../../../src/types/loader';
 import { AttrList } from '../../../src/utils/attr-list';
 import KeyLoader from '../../../src/loader/key-loader';
 import { SubtitleStreamController } from '../../../src/controller/subtitle-stream-controller';
+import { State } from '../../../src/controller/base-stream-controller';
 
 const mediaMock = {
   currentTime: 0,
+  buffered: { length: 0 },
   addEventListener() {},
   removeEventListener() {},
 };
@@ -26,6 +28,15 @@ const tracksMock = [
     attrs: new AttrList(),
   },
 ];
+
+function subtitleFragment(level) {
+  const frag = new Fragment(PlaylistLevelType.SUBTITLE, '');
+  frag.level = level;
+  frag.sn = 7;
+  frag.start = 60;
+  frag.duration = 10;
+  return frag;
+}
 
 describe('SubtitleStreamController', function () {
   let hls;
@@ -69,6 +80,42 @@ describe('SubtitleStreamController', function () {
       expect(subtitleStreamController.levels[0]).to.deep.include(tracksMock[0]);
       expect(subtitleStreamController.levels[1]).to.deep.include(tracksMock[1]);
     });
+
+    it('initializes a buffer for every track in the first subtitle group', function () {
+      expect(subtitleStreamController.tracksBuffered).to.deep.equal([[], []]);
+    });
+
+    it('initializes buffers again when a new manifest reuses the same tracks', function () {
+      subtitleStreamController.tracksBuffered[0].push({ start: 60, end: 70 });
+      subtitleStreamController.onManifestLoading();
+      hls.trigger(Events.SUBTITLE_TRACKS_UPDATED, {
+        subtitleTracks: tracksMock,
+      });
+
+      expect(subtitleStreamController.tracksBuffered).to.deep.equal([[], []]);
+    });
+
+    it('resets the old request when a replacement group reuses the track id', function () {
+      const frag = subtitleFragment(0);
+      const abortRequests = sinon.spy(frag, 'abortRequests');
+      subtitleStreamController.currentTrackId = 0;
+      subtitleStreamController.fragCurrent = frag;
+      subtitleStreamController.state = State.FRAG_LOADING;
+      sinon.stub(subtitleStreamController, 'setInterval');
+      const replacementTracks = tracksMock.map((track) => ({
+        ...track,
+        attrs: new AttrList({ NAME: 'Replacement ' + track.id }),
+      }));
+
+      hls.trigger(Events.SUBTITLE_TRACKS_UPDATED, {
+        subtitleTracks: replacementTracks,
+      });
+      hls.trigger(Events.SUBTITLE_TRACK_SWITCH, { id: 0 });
+
+      expect(abortRequests).to.have.been.calledOnce;
+      expect(subtitleStreamController.fragCurrent).to.equal(null);
+      expect(subtitleStreamController.state).to.equal(State.IDLE);
+    });
   });
 
   describe('onSubtitleTrackSwitch', function () {
@@ -99,6 +146,254 @@ describe('SubtitleStreamController', function () {
         id: -1,
       });
       expect(subtitleStreamController.clearInterval).to.have.been.calledOnce;
+    });
+
+    it('aborts the old request and allows the new track to load', function () {
+      const frag = subtitleFragment(0);
+      const abortRequests = sinon.spy(frag, 'abortRequests');
+      fragmentTracker.onFragLoaded(Events.FRAG_LOADED, { frag });
+      subtitleStreamController.fragCurrent = frag;
+      subtitleStreamController.fragPrevious = frag;
+      subtitleStreamController.state = State.FRAG_LOADING;
+
+      hls.trigger(Events.SUBTITLE_TRACK_SWITCH, { id: 1 });
+
+      expect(abortRequests).to.have.been.calledOnce;
+      expect(fragmentTracker.hasFragment(frag)).to.equal(false);
+      expect(subtitleStreamController.fragCurrent).to.equal(null);
+      expect(subtitleStreamController.fragPrevious).to.equal(null);
+      expect(subtitleStreamController.state).to.equal(State.IDLE);
+    });
+
+    it('preserves the current request when the selected track is unchanged', function () {
+      const frag = subtitleFragment(0);
+      const abortRequests = sinon.spy(frag, 'abortRequests');
+      subtitleStreamController.fragCurrent = frag;
+      subtitleStreamController.state = State.FRAG_LOADING;
+
+      hls.trigger(Events.SUBTITLE_TRACK_SWITCH, { id: 0 });
+
+      expect(abortRequests).not.to.have.been.called;
+      expect(subtitleStreamController.fragCurrent).to.equal(frag);
+      expect(subtitleStreamController.state).to.equal(State.FRAG_LOADING);
+    });
+
+    it('preserves buffered fragments when switching away', function () {
+      const frag = subtitleFragment(0);
+      fragmentTracker.fragBuffered(frag, true);
+      subtitleStreamController.fragCurrent = frag;
+      subtitleStreamController.tracksBuffered = [[{ start: 60, end: 70 }], []];
+      subtitleStreamController.state = State.IDLE;
+
+      hls.trigger(Events.SUBTITLE_TRACK_SWITCH, { id: 1 });
+
+      expect(fragmentTracker.hasFragment(frag)).to.equal(true);
+      expect(subtitleStreamController.tracksBuffered[0]).to.deep.equal([
+        { start: 60, end: 70 },
+      ]);
+    });
+
+    it('does not restart a stopped controller when switching tracks', function () {
+      subtitleStreamController.stopLoad();
+
+      hls.trigger(Events.SUBTITLE_TRACK_SWITCH, { id: 1 });
+
+      expect(subtitleStreamController.state).to.equal(State.STOPPED);
+    });
+  });
+
+  describe('onSubtitleFragProcessed', function () {
+    let currentFrag;
+
+    beforeEach(function () {
+      currentFrag = subtitleFragment(1);
+      subtitleStreamController.currentTrackId = 1;
+      subtitleStreamController.fragCurrent = currentFrag;
+      subtitleStreamController.fragPrevious = null;
+      subtitleStreamController.tracksBuffered = [[], []];
+      subtitleStreamController.state = State.FRAG_LOADING;
+      sinon.stub(subtitleStreamController, 'tick');
+      sinon.spy(fragmentTracker, 'fragBuffered');
+    });
+
+    it('buffers a successful completion for the active fragment', function () {
+      subtitleStreamController.onSubtitleFragProcessed(
+        Events.SUBTITLE_FRAG_PROCESSED,
+        { frag: currentFrag, success: true },
+      );
+
+      expect(subtitleStreamController.fragPrevious).to.equal(currentFrag);
+      expect(subtitleStreamController.state).to.equal(State.IDLE);
+      expect(subtitleStreamController.tracksBuffered).to.deep.equal([
+        [],
+        [{ start: 60, end: 70 }],
+      ]);
+      expect(fragmentTracker.fragBuffered).to.have.been.calledWith(currentFrag);
+    });
+
+    [true, false].forEach(function (success) {
+      it(`ignores an old track completion with success=${success}`, function () {
+        subtitleStreamController.onSubtitleFragProcessed(
+          Events.SUBTITLE_FRAG_PROCESSED,
+          { frag: subtitleFragment(0), success },
+        );
+
+        expect(subtitleStreamController.fragCurrent).to.equal(currentFrag);
+        expect(subtitleStreamController.fragPrevious).to.equal(null);
+        expect(subtitleStreamController.state).to.equal(State.FRAG_LOADING);
+        expect(subtitleStreamController.tracksBuffered).to.deep.equal([[], []]);
+        expect(fragmentTracker.fragBuffered).not.to.have.been.called;
+      });
+    });
+
+    it('ignores a previous source with the same track and sequence number', function () {
+      subtitleStreamController.onSubtitleFragProcessed(
+        Events.SUBTITLE_FRAG_PROCESSED,
+        { frag: subtitleFragment(1), success: true },
+      );
+
+      expect(subtitleStreamController.fragPrevious).to.equal(null);
+      expect(subtitleStreamController.state).to.equal(State.FRAG_LOADING);
+      expect(subtitleStreamController.tracksBuffered).to.deep.equal([[], []]);
+    });
+
+    it('ignores completions after subtitles are disabled', function () {
+      subtitleStreamController.onSubtitleTrackSwitch(
+        Events.SUBTITLE_TRACK_SWITCH,
+        { id: -1 },
+      );
+      subtitleStreamController.onSubtitleFragProcessed(
+        Events.SUBTITLE_FRAG_PROCESSED,
+        { frag: currentFrag, success: true },
+      );
+
+      expect(subtitleStreamController.fragCurrent).to.equal(null);
+      expect(subtitleStreamController.fragPrevious).to.equal(null);
+      expect(subtitleStreamController.tracksBuffered).to.deep.equal([[], []]);
+    });
+
+    it('does not revive the controller after media detachment', function () {
+      subtitleStreamController.onMediaDetaching();
+      subtitleStreamController.onSubtitleFragProcessed(
+        Events.SUBTITLE_FRAG_PROCESSED,
+        { frag: currentFrag, success: true },
+      );
+
+      expect(subtitleStreamController.fragPrevious).to.equal(null);
+      expect(subtitleStreamController.state).to.equal(State.STOPPED);
+      expect(subtitleStreamController.tracksBuffered).to.deep.equal([]);
+    });
+  });
+
+  describe('onError', function () {
+    [true, false].forEach(function (current) {
+      it(`${
+        current ? 'handles an active' : 'ignores an old'
+      } subtitle error`, function () {
+        const frag = subtitleFragment(1);
+        const abortRequests = sinon.spy(frag, 'abortRequests');
+        subtitleStreamController.currentTrackId = 1;
+        subtitleStreamController.fragCurrent = frag;
+        subtitleStreamController.state = State.FRAG_LOADING;
+
+        subtitleStreamController.onError(Events.ERROR, {
+          frag: current ? frag : subtitleFragment(0),
+        });
+
+        expect(abortRequests.callCount).to.equal(current ? 1 : 0);
+        expect(subtitleStreamController.state).to.equal(
+          current ? State.IDLE : State.FRAG_LOADING,
+        );
+      });
+    });
+  });
+
+  describe('subtitle decryption', function () {
+    [true, false].forEach(function (success) {
+      it(`ignores an old decryption ${
+        success ? 'success' : 'failure'
+      }`, async function () {
+        const frag = subtitleFragment(0);
+        sinon.stub(frag, 'decryptdata').get(() => ({
+          method: 'AES-128',
+          key: new Uint8Array(16),
+          iv: new Uint8Array(16),
+        }));
+        subtitleStreamController.currentTrackId = 0;
+        subtitleStreamController.fragCurrent = frag;
+        const decrypt = sinon.stub(
+          subtitleStreamController.decrypter,
+          'decrypt',
+        );
+        if (success) {
+          decrypt.resolves(new ArrayBuffer(16));
+        } else {
+          decrypt.rejects(new Error('Old decryption failed'));
+        }
+        const trigger = sinon.spy(hls, 'trigger');
+
+        subtitleStreamController._handleFragmentLoadComplete({
+          frag,
+          payload: new ArrayBuffer(16),
+        });
+        subtitleStreamController.onSubtitleTrackSwitch(
+          Events.SUBTITLE_TRACK_SWITCH,
+          { id: 1 },
+        );
+        const currentFrag = subtitleFragment(1);
+        subtitleStreamController.fragCurrent = currentFrag;
+        subtitleStreamController.state = State.FRAG_LOADING;
+        await new Promise((resolve) => self.setTimeout(resolve, 0));
+
+        expect(trigger).not.to.have.been.calledWith(Events.FRAG_DECRYPTED);
+        expect(trigger).not.to.have.been.calledWith(Events.ERROR);
+        expect(subtitleStreamController.fragCurrent).to.equal(currentFrag);
+        expect(subtitleStreamController.state).to.equal(State.FRAG_LOADING);
+        trigger.restore();
+      });
+
+      it(`handles an active decryption ${
+        success ? 'success' : 'failure'
+      }`, async function () {
+        const frag = subtitleFragment(0);
+        sinon.stub(frag, 'decryptdata').get(() => ({
+          method: 'AES-128',
+          key: new Uint8Array(16),
+          iv: new Uint8Array(16),
+        }));
+        subtitleStreamController.currentTrackId = 0;
+        subtitleStreamController.fragCurrent = frag;
+        subtitleStreamController.state = State.FRAG_LOADING;
+        const decrypt = sinon.stub(
+          subtitleStreamController.decrypter,
+          'decrypt',
+        );
+        const payload = new ArrayBuffer(16);
+        if (success) {
+          decrypt.resolves(payload);
+        } else {
+          decrypt.rejects(new Error('Active decryption failed'));
+        }
+        const trigger = sinon.stub(hls, 'trigger');
+
+        subtitleStreamController._handleFragmentLoadComplete({ frag, payload });
+        await new Promise((resolve) => self.setTimeout(resolve, 0));
+
+        if (success) {
+          expect(trigger).to.have.been.calledWith(
+            Events.FRAG_DECRYPTED,
+            sinon.match({ frag, payload }),
+          );
+          expect(trigger).not.to.have.been.calledWith(Events.ERROR);
+        } else {
+          expect(trigger).to.have.been.calledWith(
+            Events.ERROR,
+            sinon.match({ frag }),
+          );
+          expect(subtitleStreamController.state).to.equal(State.IDLE);
+        }
+        trigger.restore();
+      });
     });
   });
 
