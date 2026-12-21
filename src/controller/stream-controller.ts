@@ -47,6 +47,7 @@ export default class StreamController
   private level: number = -1;
   private _forceStartLoad: boolean = false;
   private altAudio: boolean = false;
+  private pendingAltAudio = false;
   private audioOnly: boolean = false;
   private fragPlaying: Fragment | null = null;
   private onvplaying: EventListener | null = null;
@@ -529,6 +530,7 @@ export default class StreamController
   }
 
   protected onMediaDetaching() {
+    this.pendingAltAudio = false;
     const { media } = this;
     if (media && this.onvplaying && this.onvseeked) {
       media.removeEventListener('playing', this.onvplaying);
@@ -583,6 +585,7 @@ export default class StreamController
       this.backtrackFragment =
       this.levelLastLoaded =
         null;
+    this.pendingAltAudio = false;
     this.altAudio = this.audioOnly = this.startFragRequested = false;
   }
 
@@ -762,8 +765,10 @@ export default class StreamController
     data: AudioTrackSwitchingData,
   ) {
     // if any URL found on new audio track, it is an alternate audio track
-    const fromAltAudio = this.altAudio;
+    // The audio buffer can be flushed before the alternate track switches.
+    const fromAltAudio = this.altAudio || this.pendingAltAudio;
     const altAudio = !!data.url;
+    this.pendingAltAudio = altAudio;
     // if we switch on main audio, ensure that main fragment scheduling is synced with media.buffered
     // don't do anything if we switch to alt audio: audio stream controller is handling it.
     // we will just have to change buffer scheduling on audioTrackSwitched
@@ -818,6 +823,7 @@ export default class StreamController
         this.mediaBuffer = videoBuffer;
       }
     }
+    this.pendingAltAudio = false;
     this.altAudio = altAudio;
     this.tick();
   }
