@@ -49,6 +49,32 @@ describe('StreamController', function () {
     hls.destroy();
   });
 
+  it('refills main audio when an alternate switch is cancelled before loading', function () {
+    const flush = sinon.spy();
+    hls.on(Events.BUFFER_FLUSHING, flush);
+    const main = { id: 0, url: '' };
+    const alternate = { id: 1, url: 'alternate.m3u8' };
+    sinon.stub(hls, 'audioTracks').get(() => [main, alternate]);
+    const switchTrack = (track) =>
+      streamController['onAudioTrackSwitching'](
+        Events.AUDIO_TRACK_SWITCHING,
+        track,
+      );
+
+    switchTrack(main);
+    expect(flush.called).to.be.false;
+    switchTrack(alternate);
+    switchTrack(main);
+    expect(flush.calledOnce).to.be.true;
+    expect(flush.firstCall.args[1]).to.deep.equal({
+      startOffset: 0,
+      endOffset: Infinity,
+      type: null,
+    });
+    switchTrack(main);
+    expect(flush.calledOnce).to.be.true;
+  });
+
   const assertStreamControllerStarted = (streamController) => {
     expect(streamController.hasInterval()).to.be.true;
     expect(streamController.state).to.equal(
